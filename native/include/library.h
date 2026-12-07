@@ -12,6 +12,9 @@
 
 #include <libtorrent/torrent_handle.hpp>
 
+// progress of create_torrent_from_path: pieces hashed so far, out of total
+typedef void (CALL_CONV *cs_create_progress_callback)(int32_t done, int32_t total);
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -78,6 +81,18 @@ extern "C" {
     TSW_EXPORT bool save_torrent_to_file(lt::torrent_info* torrent, const char* file_path);
     TSW_EXPORT void get_torrent_bytes(lt::torrent_info* torrent, char** out_data, int64_t* out_size);
     TSW_EXPORT void free_torrent_bytes(char* data);
+
+    // torrent creation. Reads and hashes the file or directory at root_path (an absolute UTF-8 path without a
+    // trailing separator) and returns a tsw_create_* code (see library.cpp). Blocks until done.
+    //  - name: the torrent's name, nullptr to keep the file's/directory's own
+    //  - version: tsw_create_version_*; piece_size: 0 for automatic, else a power of two, 16 KiB - 128 MiB
+    //  - progress: optional, called on the calling thread after each hashed piece
+    //  - cancel_flag: optional, hashing stops once it reads non-zero; it may be set from any thread
+    // On success *out_data holds the .torrent file; on failure *out_error holds a UTF-8 message.
+    // Both are freed with free_torrent_bytes.
+    TSW_EXPORT int32_t create_torrent_from_path(const char* root_path, const char* name, int32_t version, int32_t piece_size, bool is_private,
+        const char* comment, const char* creator, const char* const* tracker_urls, const int32_t* tracker_tiers, int32_t tracker_count,
+        cs_create_progress_callback progress, const int32_t* cancel_flag, char** out_data, int64_t* out_size, char** out_error);
 
     // file listing
     TSW_EXPORT void get_torrent_file_list(lt::torrent_info* torrent, torrent_file_list* file_list);

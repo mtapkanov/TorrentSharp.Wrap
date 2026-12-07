@@ -7,11 +7,15 @@
 #include "state_mapping.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstring>
 #include <fstream>
 #include <mutex>
 #include <optional>
 #include <unordered_set>
 #include <boost/system/system_error.hpp>
+#include <libtorrent/create_torrent.hpp>
+#include <libtorrent/disk_interface.hpp>
 #include <libtorrent/fingerprint.hpp>
 #include <libtorrent/ip_filter.hpp>
 #include <libtorrent/magnet_uri.hpp>
@@ -871,6 +875,200 @@ bool create_torrent_bytes_from_resume_data(const char* resume_data, const int64_
 void free_torrent_bytes(char* data)
 {
     delete[] data;
+}
+
+// mirrored by Methods.CreateTorrent* / TorrentVersion on the managed side
+constexpr int32_t tsw_create_ok = 0;
+constexpr int32_t tsw_create_cancelled = 1;
+constexpr int32_t tsw_create_failed = 2;
+
+constexpr int32_t tsw_create_version_v1 = 1;
+constexpr int32_t tsw_create_version_v2 = 2;
+
+static void set_error(char** out_error, const std::string& message)
+{
+    const auto alloc = new (std::nothrow) char[message.size() + 1];
+
+    if (alloc != nullptr)
+    {
+        std::memcpy(alloc, message.c_str(), message.size() + 1);
+    }
+
+    *out_error = alloc;
+}
+
+static bool is_cancel_requested(const int32_t* cancel_flag)
+{
+    static_assert(sizeof(std::atomic<int32_t>) == sizeof(int32_t) && std::atomic<int32_t>::is_always_lock_free);
+
+    return cancel_flag != nullptr && reinterpret_cast<const std::atomic<int32_t>*>(cancel_flag)->load() != 0;
+}
+
+int32_t create_torrent_from_path(const char* root_path, const char* name, const int32_t version, const int32_t piece_size, const bool is_private,
+    const char* comment, const char* creator, const char* const* tracker_urls, const int32_t* tracker_tiers, const int32_t tracker_count,
+    const cs_create_progress_callback progress, const int32_t* cancel_flag, char** out_data, int64_t* out_size, char** out_error)
+{
+    if (out_data == nullptr || out_size == nullptr || out_error == nullptr)
+    {
+        return tsw_create_failed;
+    }
+
+    *out_data = nullptr;
+    *out_size = 0;
+    *out_error = nullptr;
+
+    // nothing may escape from here: a C++ exception reaching managed code takes the process down.
+    try
+    {
+        if (root_path == nullptr)
+        {
+            set_error(out_error, "no source path");
+            return tsw_create_failed;
+        }
+
+        const std::string root(root_path);
+
+#ifdef _WIN32
+        const auto separator = root.find_last_of("/\\");
+#else
+        const auto separator = root.find_last_of('/');
+#endif
+
+        if (separator == std::string::npos || separator + 1 == root.size())
+        {
+            set_error(out_error, "the source path must be absolute, without a trailing separator");
+            return tsw_create_failed;
+        }
+
+        // the directory the torrent's own paths are relative to, separator included ("/" and "C:\" stay valid)
+        const auto parent = root.substr(0, separator + 1);
+
+        lt::create_flags_t flags{};
+
+        if (version == tsw_create_version_v1)
+        {
+            flags = lt::create_torrent::v1_only;
+        }
+        else if (version == tsw_create_version_v2)
+        {
+            flags = lt::create_torrent::v2_only;
+        }
+
+        lt::file_storage files;
+
+        // the predicate also makes the directory walk cancellable
+        lt::add_files(files, root, [cancel_flag](const std::string&) { return !is_cancel_requested(cancel_flag); }, flags);
+
+        if (is_cancel_requested(cancel_flag))
+        {
+            return tsw_create_cancelled;
+        }
+
+        if (files.num_files() == 0 || files.total_size() == 0)
+        {
+            set_error(out_error, "there is no data to put in the torrent (no files, or only empty ones)");
+            return tsw_create_failed;
+        }
+
+        // a lone file at the root, as opposed to a directory (even one holding a single file)
+        const bool single_file = files.num_files() == 1 && files.file_path(lt::file_index_t{0}) == files.name();
+
+        lt::create_torrent torrent(files, piece_size, flags);
+        torrent.set_priv(is_private);
+
+        if (comment != nullptr)
+        {
+            torrent.set_comment(comment);
+        }
+
+        if (creator != nullptr)
+        {
+            torrent.set_creator(creator);
+        }
+
+        for (int32_t i = 0; tracker_urls != nullptr && tracker_tiers != nullptr && i < tracker_count; ++i)
+        {
+            torrent.add_tracker(tracker_urls[i], tracker_tiers[i]);
+        }
+
+        // set_piece_hashes has no way to ask it to stop, and an exception thrown from its callback would
+        // unwind past libtorrent's job bookkeeping. Aborting its disk I/O is how it stops itself: queued
+        // jobs complete with operation_aborted, new ones are refused, and it returns normally. The disk
+        // object is its own, so it's picked up on the way through the constructor.
+        lt::disk_interface* disk = nullptr;
+        const lt::disk_io_constructor_type disk_constructor = [&disk](lt::io_context& ios, const lt::settings_interface& settings, lt::counters& counters)
+        {
+            auto result = lt::default_disk_io_constructor(ios, settings, counters);
+            disk = result.get();
+            return result;
+        };
+
+        const auto total = torrent.num_pieces();
+        bool aborted = false;
+
+        const auto on_piece = [&](const lt::piece_index_t piece)
+        {
+            if (aborted)
+            {
+                return;
+            }
+
+            if (progress != nullptr && !is_cancel_requested(cancel_flag))
+            {
+                progress(static_cast<int32_t>(piece) + 1, total);
+            }
+
+            // checked after the callback too, so cancelling from inside it takes effect at once
+            if (is_cancel_requested(cancel_flag))
+            {
+                aborted = true;
+                disk->abort(true);
+            }
+        };
+
+        lt::error_code ec;
+        const auto settings = lt::default_settings();
+        lt::set_piece_hashes(torrent, parent, settings, disk_constructor, on_piece, ec);
+
+        if (is_cancel_requested(cancel_flag))
+        {
+            return tsw_create_cancelled;
+        }
+
+        if (ec)
+        {
+            // after a read error libtorrent aborts the other jobs, and their operation_aborted replaces the cause
+            set_error(out_error, ec == boost::asio::error::operation_aborted
+                ? std::string("failed to read the source files (unreadable, removed or changed while hashing)")
+                : "failed to read the source files: " + ec.message());
+            return tsw_create_failed;
+        }
+
+        // only now: until hashing is over the name is also where the files are read from. A single file's
+        // own name is the torrent's name (v2 keys its file tree by it), so both change together.
+        if (name != nullptr && *name != '\0')
+        {
+            if (single_file)
+            {
+                files.rename_file(lt::file_index_t{0}, name);
+            }
+
+            files.set_name(name);
+        }
+
+        copy_out(torrent.generate_buf(), out_data, out_size);
+        return tsw_create_ok;
+    }
+    catch (const std::exception& e)
+    {
+        set_error(out_error, e.what());
+        return tsw_create_failed;
+    }
+    catch (...)
+    {
+        set_error(out_error, "unknown native error");
+        return tsw_create_failed;
+    }
 }
 
 // given a torrent handle, get the list of files in the torrent.
